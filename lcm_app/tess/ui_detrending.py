@@ -24,6 +24,36 @@ from PyQt5.QtWidgets import (
 )
 
 
+def fit_trend(time, flux, err, degree, exclude_eclipses):
+    """Polynomial trend of one segment and the points used; eclipses are dropped by iterative 3-sigma clipping below the trend."""
+    keep = np.ones(time.size, bool)
+    for _ in range(10):
+        trend = np.poly1d(np.polyfit(time[keep], flux[keep], degree, w=1 / err[keep]))(time)
+        if not exclude_eclipses:
+            break
+        resid = flux / trend - 1
+        center = np.median(resid[keep])
+        low = resid < center - 3 * 1.4826 * np.median(np.abs(resid[keep] - center))
+        if (~low == keep).all() or low.sum() > time.size / 2:
+            break
+        keep = ~low
+    else:
+        trend = np.poly1d(np.polyfit(time[keep], flux[keep], degree, w=1 / err[keep]))(time)
+    return trend, keep
+
+
+def around_eclipse_scatter(time, flux, dips):
+    """Scatter (ppt) of the median flux just before and after each dip; nan with fewer than three dips."""
+    edges = np.flatnonzero(np.diff(np.r_[0, dips.astype(int), 0]))
+    levels = []
+    for a, b in zip(edges[::2], edges[1::2]):
+        duration = time[b - 1] - time[a]
+        side = ~dips & (((time >= time[a] - duration) & (time < time[a])) | ((time > time[b - 1]) & (time <= time[b - 1] + duration)))
+        if b - a >= 3 and side.sum() >= 5:
+            levels.append(np.nanmedian(flux[side]))
+    return np.std(levels, ddof=1) * 1e3 if len(levels) > 2 else np.nan
+
+
 class DetrendingMixin:
     """
     Detrending tab UI and logic.
@@ -73,8 +103,12 @@ class DetrendingMixin:
             ]
         )
         self.degree_combo.setCurrentIndex(1)
+        self.exclude_eclipses_checkbox = QCheckBox("Exclude eclipses from fit")
+        self.exclude_eclipses_checkbox.setChecked(True)
+        self.exclude_eclipses_checkbox.setToolTip("Points far below the trend (eclipses) are dropped and the fit is repeated")
 
         polynomial_fit_layout.addWidget(self.degree_combo)
+        polynomial_fit_layout.addWidget(self.exclude_eclipses_checkbox)
         polynomial_fit_group.setLayout(polynomial_fit_layout)
         polynomial_fit_group.setFixedHeight(100)
 
@@ -185,6 +219,52 @@ class DetrendingMixin:
         ax.set_title("Detrending of Light Curve")
         self.canvas_detrending.draw()
 
+    def _trends(self, segments, exclude_eclipses):
+        """Trend over the given segments (nan outside them) and the mask of points used in the fits."""
+        degree = int(self.degree_combo.currentText().split()[0][0])
+        trend = np.full(self.time.size, np.nan)
+        keep = np.ones(self.time.size, bool)
+        for start_time, end_time in segments:
+            mask = (self.time >= start_time) & (self.time <= end_time)
+            if mask.any():
+                trend[mask], keep[mask] = fit_trend(self.time[mask], self.flux[mask], self.flux_err[mask], degree, exclude_eclipses)
+        return trend, keep
+
+    def _plot_trend(self, segments, title):
+        """Data, trend and excluded points, titled with the around-eclipse scatter of both fit modes for comparison."""
+        shown, keep = self._trends(segments, True)
+        plain, _ = self._trends(segments, False)
+        with_excl, without = (around_eclipse_scatter(self.time, self.flux / t, ~keep) for t in (shown, plain))
+        if not self.exclude_eclipses_checkbox.isChecked():
+            shown, keep = plain, np.ones(self.time.size, bool)
+
+        ax = self.figure_detrending.gca()
+        ax.clear()
+        ax.errorbar(self.time, self.flux, yerr=self.flux_err, fmt=".", color="dodgerblue", markersize=5, capsize=1, elinewidth=1.5, ls="none")
+        if (~keep).any():
+            ax.plot(self.time[~keep], self.flux[~keep], ".", color="gray", markersize=5, zorder=5, label="excluded from fit")
+            ax.legend(loc="upper right", fontsize=8)
+        for start_time, end_time in segments:
+            mask = (self.time >= start_time) & (self.time <= end_time)
+            ax.plot(self.time[mask], shown[mask], "--", color="red", zorder=10)
+        scatter = ("too few eclipses to compare the fits" if np.isnan(with_excl) else
+                   f"around-eclipse scatter, lower is better: {with_excl:.2f} ppt with eclipses excluded, {without:.2f} ppt without")
+        ax.set_title(f"{title}\n{scatter}", fontsize=10)
+        ax.set_ylabel("Flux ($electrons^{-1}$)")
+        ax.set_xlabel("Time - 2457000 ($day$)")
+
+    def _remove_trend(self, segments):
+        """Divide the segments by their trend and normalize the whole light curve to a median of one."""
+        if self.pre_detrend_time is None:
+            self.pre_detrend_time = self.time.copy()
+            self.pre_detrend_flux = self.flux.copy()
+            self.pre_detrend_flux_err = self.flux_err.copy()
+        trend, _ = self._trends(segments, self.exclude_eclipses_checkbox.isChecked())
+        trend = np.where(np.isnan(trend), 1, trend)
+        median_flux = np.median(self.flux / trend)
+        self.flux = self.flux / trend / median_flux
+        self.flux_err = self.flux_err / trend / median_flux
+
     # -------------------- Manual detrending --------------------
     def enable_detrending_region_selection(self):
         """Enable rectangle selection for manual detrending."""
@@ -253,21 +333,7 @@ class DetrendingMixin:
                 QMessageBox.warning(self, "Warning", "No manual regions selected for detrending.")
                 return
 
-            ax = self.figure_detrending.gca()
-            ax.clear()
-            ax.errorbar(self.time, self.flux, yerr=self.flux_err, fmt=".", color="dodgerblue", markersize=5, capsize=1, elinewidth=1.5)
-
-            for start_time, end_time in self.detrend_segments:
-                mask = (self.time >= start_time) & (self.time <= end_time)
-                if not mask.any():
-                    continue
-
-                p = np.poly1d(np.polyfit(self.time[mask], self.flux[mask], w=1 / self.flux_err[mask], deg=degree))
-                ax.plot(self.time[mask], p(self.time[mask]), "--", color="red", zorder=10)
-
-            ax.set_ylabel("Flux ($electrons^{-1}$)")
-            ax.set_xlabel("Time - 2457000 ($day$)")
-            ax.set_title("Detrending of Light Curve")
+            self._plot_trend(self.detrend_segments, "Detrending of Light Curve")
 
             if hasattr(self, "detrending_selector") and self.detrending_selector:
                 self.detrending_selector.set_active(False)
@@ -290,43 +356,11 @@ class DetrendingMixin:
     def remove_manual_trend(self):
         """Remove polynomial fit (detrend) for manually selected segments."""
         try:
-            if self.pre_detrend_time is None:
-                self.pre_detrend_time = self.time.copy()
-                self.pre_detrend_flux = self.flux.copy()
-                self.pre_detrend_flux_err = self.flux_err.copy()
-
             if not self.detrend_segments:
                 QMessageBox.warning(self, "Warning", "No regions selected for manual detrending.")
                 return
 
-            degree = int(self.degree_combo.currentText().split()[0][0])
-
-            updated_flux = self.flux.copy()
-            updated_flux_err = self.flux_err.copy()
-
-            for start_time, end_time in self.detrend_segments:
-                mask = (self.time >= start_time) & (self.time <= end_time)
-                time_segment = self.time[mask]
-                flux_segment = self.flux[mask]
-                flux_err_segment = self.flux_err[mask]
-
-                if len(time_segment) == 0:
-                    continue
-
-                pdc_coef = np.polyfit(time_segment, flux_segment, w=1 / flux_err_segment, deg=degree)
-                pdc_parabola = np.poly1d(pdc_coef)
-                pdc_par_val = pdc_parabola(time_segment)
-
-                updated_flux[mask] = flux_segment / pdc_par_val
-                updated_flux_err[mask] = flux_err_segment / pdc_par_val
-
-            self.flux = updated_flux
-            self.flux_err = updated_flux_err
-
-            median_flux = np.median(self.flux)
-            self.flux /= median_flux
-            self.flux_err /= median_flux
-
+            self._remove_trend(self.detrend_segments)
             self.detrend_segments.clear()
 
             ax = self.figure_detrending.gca()
@@ -396,21 +430,7 @@ class DetrendingMixin:
                 QMessageBox.warning(self, "Warning", "No automated regions selected for detrending.")
                 return
 
-            ax = self.figure_detrending.gca()
-            ax.clear()
-            ax.errorbar(self.time, self.flux, yerr=self.flux_err, fmt=".", color="dodgerblue", markersize=5, capsize=1, elinewidth=1.5, ls="none")
-
-            for start_time, end_time in self.automated_segments:
-                mask = (self.time >= start_time) & (self.time <= end_time)
-                if not mask.any():
-                    continue
-
-                p = np.poly1d(np.polyfit(self.time[mask], self.flux[mask], w=1 / self.flux_err[mask], deg=degree))
-                ax.plot(self.time[mask], p(self.time[mask]), "--", color="red", zorder=10)
-
-            ax.set_ylabel("Flux ($electrons^{-1}$)")
-            ax.set_xlabel("Time - 2457000 ($day$)")
-            ax.set_title("Automated Detrending of Light Curve")
+            self._plot_trend(self.automated_segments, "Automated Detrending of Light Curve")
             self.canvas_detrending.draw()
 
             self._info(f"Automated detrending displayed with degree {degree}.")
@@ -420,43 +440,11 @@ class DetrendingMixin:
     def remove_automated_trend(self):
         """Remove polynomial fit (detrend) for automatically detected segments."""
         try:
-            if self.pre_detrend_time is None:
-                self.pre_detrend_time = self.time.copy()
-                self.pre_detrend_flux = self.flux.copy()
-                self.pre_detrend_flux_err = self.flux_err.copy()
-
             if not self.automated_segments:
                 QMessageBox.warning(self, "Warning", "No segments detected for automated detrending.")
                 return
 
-            degree = int(self.degree_combo.currentText().split()[0][0])
-
-            updated_flux = self.flux.copy()
-            updated_flux_err = self.flux_err.copy()
-
-            for start_time, end_time in self.automated_segments:
-                mask = (self.time >= start_time) & (self.time <= end_time)
-                time_segment = self.time[mask]
-                flux_segment = self.flux[mask]
-                flux_err_segment = self.flux_err[mask]
-
-                if len(time_segment) == 0:
-                    continue
-
-                pdc_coef = np.polyfit(time_segment, flux_segment, w=1 / flux_err_segment, deg=degree)
-                pdc_parabola = np.poly1d(pdc_coef)
-                pdc_par_val = pdc_parabola(time_segment)
-
-                updated_flux[mask] = flux_segment / pdc_par_val
-                updated_flux_err[mask] = flux_err_segment / pdc_par_val
-
-            self.flux = updated_flux
-            self.flux_err = updated_flux_err
-
-            median_flux = np.median(self.flux)
-            self.flux /= median_flux
-            self.flux_err /= median_flux
-
+            self._remove_trend(self.automated_segments)
             self.automated_segments.clear()
 
             ax = self.figure_detrending.gca()
