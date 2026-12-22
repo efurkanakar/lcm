@@ -22,7 +22,7 @@ import astropy.units as u
 from astropy.visualization import quantity_support
 from astroplan import moon_illumination
 
-from PyQt5.QtCore import Qt, QSize, pyqtSlot, QSortFilterProxyModel, QTimer
+from PyQt5.QtCore import Qt, QSettings, QSize, pyqtSlot, QSortFilterProxyModel, QTimer
 from PyQt5.QtWidgets import (
     QApplication, QWidget, QPushButton, QLineEdit, QTextEdit, QGroupBox,
     QComboBox, QSpinBox, QCheckBox, QFileDialog, QDialogButtonBox,
@@ -47,16 +47,6 @@ from lcm_app.tess.threads import (
     tess_future_sectors,
 )
 
-
-# If you want to write file path manually, comment out below line
-from dropbox_util import find_dropbox_folder
-
-try:
-    import dropbox_util
-
-    dropbox_available = True
-except ImportError:
-    dropbox_available = False
 
 from lcm_app.controller import TESSController
 from lcm_app.config import load_download_dir, save_download_dir
@@ -311,16 +301,13 @@ class MainWindow(QWidget):
 
     @pyqtSlot()
     def select_data_file(self):
-        if dropbox_available:
-            dropbox_path = dropbox_util.find_dropbox_folder()
-            initial_dir = os.path.join(dropbox_path, "PCEB_project/observations/reduction_outputs")
-        else:
-            initial_dir = "C:/Users/furka/Documents/data"
-
+        settings = QSettings("lcm", "lcm")
+        initial_dir = settings.value("data_file_dir", str(Path.home()))
         self.data_file_path, _ = QFileDialog.getOpenFileName(self, "Select Data File", initial_dir,
                                                              "Data Files (*.dat)")
 
         if self.data_file_path:
+            settings.setValue("data_file_dir", str(Path(self.data_file_path).parent))
             self.warning_label.setText("Press Enter to save the plot")
             self.plot_data(self.data_file_path)
             self.info(self.data_file_path)
