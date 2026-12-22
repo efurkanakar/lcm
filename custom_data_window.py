@@ -1,4 +1,3 @@
-import os
 import numpy as np
 import pandas as pd
 
@@ -15,6 +14,24 @@ from matplotlib.backends.backend_qt5 import NavigationToolbar2QT as NavigationTo
 
 from kepler import KeplerOutlierTab, KeplerDetrendingTab, KeplerPhaseFoldTab
 from lcm_app.common.ui_utils import place_on_primary
+
+
+def read_table(file_path):
+    """Light curve table from an Excel or a tab, semicolon, comma or space separated file, with or without a header."""
+    with open(file_path, "rb") as file:
+        first_line = file.readline()
+    if first_line.startswith((b"PK", b"\xd0\xcf")):
+        reader, options = pd.read_excel, {}
+    else:
+        sep = next((s for s in "\t;," if s.encode() in first_line), r"\s+")
+        reader, options = pd.read_csv, {"sep": sep, "decimal": "," if sep == ";" else "."}
+
+    first_row = reader(file_path, header=None, nrows=1, **options).iloc[0]
+    if pd.to_numeric(first_row, errors="coerce").isna().any():
+        return reader(file_path, **options)
+    df = reader(file_path, header=None, **options)
+    df.columns = [f"Col {i + 1}" for i in range(df.shape[1])]
+    return df
 
 
 class CustomDataWindow(QWidget):
@@ -146,11 +163,7 @@ class CustomDataWindow(QWidget):
 
     def load_dataframe(self, file_path: str):
         try:
-            ext = os.path.splitext(file_path)[1].lower()
-            if ext in [".xls", ".xlsx"]:
-                df = pd.read_excel(file_path)
-            else:
-                df = pd.read_csv(file_path, sep=None, engine="python")
+            df = read_table(file_path)
 
             if df.empty:
                 raise ValueError("Loaded file is empty.")

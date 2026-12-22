@@ -4,7 +4,7 @@ from pathlib import Path
 
 
 _DEFAULT_ROOT = Path(__file__).resolve().parent.parent
-_CONFIG_FILE = _DEFAULT_ROOT / "download_settings.json"  # Example (Linux/macOS): {"download_dir": "~/Dropbox/PCEB_downloads"}, (Windows): {"download_dir": "%USERPROFILE%\\Dropbox\\PCEB_downloads"}
+_CONFIG_FILE = _DEFAULT_ROOT / "download_settings.json"  # Example (Linux/macOS): {"download_dir": "~/Dropbox/lcm_downloads"}, (Windows): {"download_dir": "%USERPROFILE%\\Dropbox\\lcm_downloads"}
 _USER_CONFIG = Path.home() / ".lcm_download_settings.json"  # User-specific config (overrides repo file, keeps Dropbox clean)
 
 
