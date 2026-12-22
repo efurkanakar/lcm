@@ -14,6 +14,7 @@ from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qt5 import NavigationToolbar2QT as NavigationToolbar
 
 from kepler import KeplerOutlierTab, KeplerDetrendingTab, KeplerPhaseFoldTab
+from lcm_app.common.ui_utils import place_on_primary
 
 
 class CustomDataWindow(QWidget):
@@ -120,11 +121,11 @@ class CustomDataWindow(QWidget):
 
     def adjust_geometry(self):
         if self.screen_width == 2560 and self.screen_height == 1440:
-            self.setGeometry(400, 300, 1000, 800)
+            place_on_primary(self, 400, 300, 1000, 800)
         elif self.screen_width == 1920 and self.screen_height == 1080:
-            self.setGeometry(300, 200, 1000, 800)
+            place_on_primary(self, 300, 200, 1000, 800)
         else:
-            self.setGeometry(250, 150, 1000, 800)
+            place_on_primary(self, 250, 150, 1000, 800)
         self.setMinimumSize(900, 700)
 
     def _setup_combo(self, combo: QComboBox, placeholder: str):

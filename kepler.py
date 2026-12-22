@@ -19,18 +19,19 @@ from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 
 
 from astropy.io import fits
-from astroquery.mast import Observations
-from lcm_app.config import load_download_dir
+from lcm_app.common.ui_utils import place_on_primary
 
 from scipy.special import erfcinv
 from sklearn.mixture import GaussianMixture
-from tess_util import phase_fold_manually
+from tess_util import (K2_EARTH_POINT, fetch_k2_lightcurve, fetch_kepler_lightcurve, list_k2_lightcurves,
+                       list_kepler_lightcurves, phase_fold_manually, resolve_kepler_id)
 from astropy.timeseries import LombScargle, BoxLeastSquares
 from scipy.optimize import minimize_scalar, curve_fit
 from scipy.signal import find_peaks
 from scipy.interpolate import UnivariateSpline
 
 
+from concurrent.futures import ThreadPoolExecutor
 from itertools import zip_longest
 
 
@@ -107,7 +108,6 @@ def html_notfound(survey, star):
 
 
 number_re = re.compile(r'\d+')
-campaign_re = re.compile(r"C(\d+)")
 
 
 def _add_placeholder(combo: QComboBox, text: str):
@@ -126,12 +126,8 @@ class KeplerSearchThread(QThread):
 
     def run(self):
         try:
-            result = Observations.query_criteria(
-                obs_collection="Kepler",
-                objectname=self.star_name,
-                dataproduct_type="timeseries",
-                radius=0
-            )
+            kic = resolve_kepler_id(self.star_name, "KIC")
+            result = list_kepler_lightcurves(kic) if kic else {}
         except Exception as e:
             result = e
         self.resultReady.emit(result)
@@ -145,24 +141,19 @@ class K2SearchThread(QThread):
 
     def run(self):
         try:
-            result = Observations.query_criteria(
-                obs_collection="K2",
-                objectname=self.star_name,
-                dataproduct_type="timeseries",
-                radius=0
-            )
+            epic = resolve_kepler_id(self.star_name, "EPIC")
+            result = list_k2_lightcurves(epic) if epic else []
         except Exception as e:
             result = e
         self.resultReady.emit(result)
 
 
 class KeplerDownloadThread(QThread):
-    resultReady = pyqtSignal(object, object, object, object)  # t, f, e, extra
+    resultReady = pyqtSignal(object, object, object, object)  # t, f, e, error
 
-    def __init__(self, star, qres, cadence, quarter, flux_type, apply_quality_filter, parent=None):
+    def __init__(self, star, cadence, quarter, flux_type, apply_quality_filter, parent=None):
         super().__init__(parent)
         self.star = star
-        self.qres = qres
         self.cad = cadence       # "SLC" | "LLC"
         self.quarter = quarter
         self.ftype = flux_type   # e.g. "SAP_FLUX"
@@ -170,70 +161,35 @@ class KeplerDownloadThread(QThread):
 
     def run(self):
         try:
-            # 1) Sorgu
-            if self.qres is None:
-                self.qres = Observations.query_criteria(
-                    obs_collection="Kepler",
-                    objectname=self.star,
-                    dataproduct_type="timeseries",
-                    radius=0
-                )
-                if len(self.qres) == 0:
-                    raise RuntimeError(f"No Kepler data found for {self.star!r}")
+            kic = resolve_kepler_id(self.star, "KIC")
+            files = list_kepler_lightcurves(kic) if kic else {}
+            keys = files.get((self.cad.lower(), self.quarter))
+            if not keys:
+                raise RuntimeError(f"No {self.cad} data for {self.star!r} in quarter {self.quarter}")
 
-            # 2) Ürünleri al, cadence filtresi
-            products = Observations.get_product_list(self.qres)
-            filtered = Observations.filter_products(
-                products, productSubGroupDescription=self.cad
-            )
+            with ThreadPoolExecutor(4) as pool:
+                paths = list(pool.map(fetch_kepler_lightcurve, keys))
 
-            # Quarter eşleştirmesi
-            mprods = []
-            for p in filtered:
-                desc = p["description"]
-                # description sonundaki sayıya bakıyoruz
-                digits = "".join(filter(str.isdigit, desc.split("_")[-1]))
-                if digits and int(digits) == self.quarter:
-                    mprods.append(p)
-
-            if not mprods:
-                raise RuntimeError(f"Quarter {self.quarter} – cadence {self.cad} yok.")
-
-            # 3) İndirme + okuma
             all_t, all_f, all_e = [], [], []
-            for p in mprods:
-                dl_dir = load_download_dir()
-                kwargs = {"mrp_only": True}
-                if dl_dir is not None:
-                    kwargs["download_dir"] = str(dl_dir)
-                dl_tbl = Observations.download_products(p, **kwargs)
-                path = dl_tbl["Local Path"][0]
+            for path in paths:
                 with fits.open(path) as hdul:
                     t = hdul[1].data["TIME"]
                     f = hdul[1].data[self.ftype]
                     e = hdul[1].data[f"{self.ftype}_ERR"]
                     q = hdul[1].data["SAP_QUALITY"]
+                mask = np.isfinite(t) & np.isfinite(f)
+                if self.qfilt:
+                    mask &= (q == 0) & np.isfinite(e)
+                all_t.append(t[mask])
+                all_f.append(f[mask])
+                all_e.append(e[mask])
 
-                    if self.qfilt:
-                        mask = (q == 0) & np.isfinite(t) & np.isfinite(f) & np.isfinite(e)
-                    else:
-                        mask = np.isfinite(t) & np.isfinite(f)
-
-                    all_t.append(t[mask])
-                    all_f.append(f[mask])
-                    all_e.append(e[mask])
-
-            # 4) Birleştir & sırala
-            t = np.concatenate(all_t)
-            f = np.concatenate(all_f)
-            e = np.concatenate(all_e)
+            t, f, e = np.concatenate(all_t), np.concatenate(all_f), np.concatenate(all_e)
             idx = np.argsort(t)
-
-            # 5) Sonucu emit et
-            self.resultReady.emit(t[idx], f[idx], e[idx], self.qres)
-
+            self.resultReady.emit(t[idx], f[idx], e[idx], None)
         except Exception as exc:
             self.resultReady.emit(None, None, None, exc)
+
 
 class KeplerQueryTab(QWidget):
     def __init__(self, screen_width, screen_height, star_name=None, parent=None):
@@ -242,7 +198,6 @@ class KeplerQueryTab(QWidget):
         self.screen_height = screen_height
         self.star_name = star_name
 
-        self.query_result = None
         self.selected_cadence = None
         self.time = None
         self.flux = None
@@ -412,20 +367,10 @@ class KeplerQueryTab(QWidget):
             return
 
         # ------------------------------------------------------------------------
-        # 1) Ürünleri al, kısa-uzun cadence kümelerini hazırla
+        # 1) Kısa-uzun cadence quarter kümelerini hazırla
         # ------------------------------------------------------------------------
-        self.query_result = result
-        products = Observations.get_product_list(result)
-        filtered_slc = Observations.filter_products(products, productSubGroupDescription="SLC")
-        filtered_llc = Observations.filter_products(products, productSubGroupDescription="LLC")
-
-        # Quarter kümelerini çıkar
-        self._slc_quarters = {int(''.join(filter(str.isdigit, p["description"].split("_")[-1])))
-                              for p in filtered_slc
-                              if ''.join(filter(str.isdigit, p["description"].split("_")[-1]))}
-        self._llc_quarters = {int(''.join(filter(str.isdigit, p["description"].split("_")[-1])))
-                              for p in filtered_llc
-                              if ''.join(filter(str.isdigit, p["description"].split("_")[-1]))}
+        self._slc_quarters = {quarter for cadence, quarter in result if cadence == "slc"}
+        self._llc_quarters = {quarter for cadence, quarter in result if cadence == "llc"}
 
         # ------------------------------------------------------------------------
         # 2) Bilgilendirme kutusu
@@ -438,9 +383,9 @@ class KeplerQueryTab(QWidget):
         # ------------------------------------------------------------------------
         # 3) Cadence combobox’ını sinyal göndermeden doldur
         options = []
-        if filtered_slc:
+        if self._slc_quarters:
             options.append("Short Cadence")
-        if filtered_llc:
+        if self._llc_quarters:
             options.append("Long Cadence")
 
         self.cadence_combo.blockSignals(True)
@@ -525,8 +470,7 @@ class KeplerQueryTab(QWidget):
         # ── 3) Arka-plan iş parçasını başlat
         flux_type = self.flux_type_combo.currentText().replace(" ", "_")
         self._dlThread = KeplerDownloadThread(
-            star, self.query_result,
-            self.selected_cadence, quarter,
+            star, self.selected_cadence, quarter,
             flux_type,
             self.quality_nan_checkbox.isChecked()
         )
@@ -548,7 +492,6 @@ class KeplerQueryTab(QWidget):
 
         # Başarılı – verileri sakla & çiz
         self.time, self.flux, self.flux_err = t, f, e
-        self.query_result = extra  # query_result cache’i (olay yeni sorguysa)
 
         flux_type = self.flux_type_combo.currentText().replace(" ", "_")
         self.figure.clear()
@@ -2367,77 +2310,33 @@ class KeplerPhaseFoldTab(QWidget):
 
 
 class K2DownloadThread(QThread):
-    resultReady = pyqtSignal(object, object, object, object)  # t, f, e, extra
+    resultReady = pyqtSignal(object, object, object, object)  # t, f, e, error
 
-    def __init__(self, star, qres, cadence, campaign, flux_type, apply_quality_filter, parent=None):
+    def __init__(self, star, cadence, campaign, flux_type, apply_quality_filter, parent=None):
         super().__init__(parent)
         self.star = star
-        self.qres = qres
-        self.cad = cadence    # e.g. "KSC" veya "KLC"
-        self.camp = campaign  # kampanya numarası (int)
+        self.cad = cadence    # "slc" | "llc"
+        self.camp = campaign
         self.ftype = flux_type
         self.qfilt = apply_quality_filter
 
     def run(self):
         try:
-            # 1) Sorgu
-            if self.qres is None:
-                self.qres = Observations.query_criteria(
-                    obs_collection="K2",
-                    objectname=self.star,
-                    dataproduct_type="timeseries",
-                    radius=0
-                )
-                if len(self.qres) == 0:
-                    raise RuntimeError(f"No K2 data for '{self.star}'")
-
-            # 2) Ürünleri al ve filtrele
-            prods = Observations.get_product_list(self.qres)
-            # get("description") yerine p["description"] kullanıyoruz
-            filt = [p for p in prods if self.cad in p["description"]]
-
-            matches = []
-            for p in filt:
-                desc = p["description"]
-                m = campaign_re.search(desc)
-                if m and int(m.group(1)) == self.camp:
-                    matches.append(p)
-
-            if not matches:
-                raise RuntimeError(f"No data for Campaign {self.camp} ({self.cad})")
-
-            # 3) İndirme + okuma
-            all_t, all_f, all_e = [], [], []
-            for p in matches:
-                dl_dir = load_download_dir()
-                kwargs = {"mrp_only": True}
-                if dl_dir is not None:
-                    kwargs["download_dir"] = str(dl_dir)
-                dl = Observations.download_products(p, **kwargs)
-                path = dl["Local Path"][0]
-                with fits.open(path) as hd:
-                    t = hd[1].data["TIME"]
-                    f = hd[1].data[self.ftype]
-                    e = hd[1].data[f"{self.ftype}_ERR"]
-                    q = hd[1].data["SAP_QUALITY"]
-                    if self.qfilt:
-                        mask = (q == 0) & np.isfinite(t) & np.isfinite(f) & np.isfinite(e)
-                    else:
-                        mask = np.isfinite(t) & np.isfinite(f)
-
-                    all_t.append(t[mask])
-                    all_f.append(f[mask])
-                    all_e.append(e[mask])
-
-            # 4) Birleştir & sırala
-            t = np.concatenate(all_t)
-            f = np.concatenate(all_f)
-            e = np.concatenate(all_e)
-            idx = np.argsort(t)
-
-            # 5) Sonucu emit et
-            self.resultReady.emit(t[idx], f[idx], e[idx], self.qres)
-
+            epic = resolve_kepler_id(self.star, "EPIC")
+            if epic is None:
+                raise RuntimeError(f"No K2 data for '{self.star}'")
+            with fits.open(fetch_k2_lightcurve(epic, self.camp, self.cad)) as hd:
+                t = hd[1].data["TIME"]
+                f = hd[1].data[self.ftype]
+                e = hd[1].data[f"{self.ftype}_ERR"]
+                q = hd[1].data["SAP_QUALITY"]
+            mask = np.isfinite(t) & np.isfinite(f)
+            if self.qfilt:
+                if (self.cad, self.camp) == ("slc", 6):
+                    # The archive's C6 short-cadence files wrongly flag good data as Earth point
+                    q = q & ~K2_EARTH_POINT
+                mask &= (q == 0) & np.isfinite(e)
+            self.resultReady.emit(t[mask], f[mask], e[mask], None)
         except Exception as ex:
             self.resultReady.emit(None, None, None, ex)
 
@@ -2484,7 +2383,7 @@ class K2QueryTab(QWidget):
         cr = QHBoxLayout()
         self.cadence_combo = QComboBox()
         self.cadence_combo.setEditable(True)
-        self.cadence_combo.lineEdit().setPlaceholderText("Cadence (KSC = short, KLC = long)")
+        self.cadence_combo.lineEdit().setPlaceholderText("Cadence (short / long)")
         self.cadence_combo.currentIndexChanged.connect(self.update_campaign_list)
         cr.addWidget(self.cadence_combo)
 
@@ -2546,15 +2445,8 @@ class K2QueryTab(QWidget):
 
     def _cad_to_code(self, txt: str) -> str:
         t = txt.strip().upper()
-        if "KSC" in t:
-            return "KSC"
-        if "KLC" in t:
-            return "KLC"
-        if t.startswith("SHORT"):
-            return "KSC"
-        if t.startswith("LONG"):
-            return "KLC"
-        return "KLC"
+        return "slc" if t.startswith("SHORT") or "KSC" in t else "llc"
+
     def redraw_plot(self):
         if self.time is None:
             return
@@ -2606,15 +2498,12 @@ class K2QueryTab(QWidget):
             return
 
         self.query_result = result
-        products = Observations.get_product_list(result)
-
-        have_ksc = any("KSC" in p["description"] for p in products)
-        have_klc = any("KLC" in p["description"] for p in products)
+        cadences = {cadence for cadence, _ in result}
 
         self.cadence_combo.blockSignals(True)
         self.cadence_combo.clear()
-        if have_ksc: self.cadence_combo.addItem("Short Cadence")
-        if have_klc: self.cadence_combo.addItem("Long Cadence")
+        if "slc" in cadences: self.cadence_combo.addItem("Short Cadence")
+        if "llc" in cadences: self.cadence_combo.addItem("Long Cadence")
         self.cadence_combo.setCurrentIndex(0)
         self.cadence_combo.setEnabled(True)
         self.campaign_combo.setEnabled(True)
@@ -2628,11 +2517,7 @@ class K2QueryTab(QWidget):
 
         code = self._cad_to_code(self.cadence_combo.currentText())
 
-        products = Observations.get_product_list(self.query_result)
-        filt = [p for p in products if code in p["description"]]
-
-        camps = sorted({int(campaign_re.search(p["description"]).group(1))
-                        for p in filt if campaign_re.search(p["description"])})
+        camps = [campaign for cadence, campaign in self.query_result if cadence == code]
         self.campaign_combo.clear()
         for c in camps:
             self.campaign_combo.addItem(str(c))
@@ -2661,8 +2546,7 @@ class K2QueryTab(QWidget):
 
         self.dl_thread = K2DownloadThread(
             star=star,
-            qres=self.query_result,
-            cadence=cad_code,  # ⬅️ artık “KSC” veya “KLC”
+            cadence=cad_code,
             campaign=camp,
             flux_type=ftype,
             apply_quality_filter=self.quality_nan_checkbox.isChecked()
@@ -2684,7 +2568,6 @@ class K2QueryTab(QWidget):
 
         # otherwise, plot
         self.time, self.flux, self.flux_err = t, f, e
-        self.query_result = extra   # update cache if the thread re-queried
         self.redraw_plot()
         self.figure.clear()
         ax = self.figure.add_subplot(111)
@@ -2701,7 +2584,7 @@ class K2QueryTab(QWidget):
         ax.set_xlabel("Time – 2454833 (day)")
         ax.set_ylabel("Flux ($electrons^{-1}$)")
 
-        title = f"{self._current_ftype.replace('_',' ')} Light Curve - Campaign: {self._current_camp})"
+        title = f"{self._current_ftype.replace('_',' ')} Light Curve - Campaign: {self._current_camp}"
         ax.set_title(title)
 
         self.figure.tight_layout()
@@ -2817,11 +2700,11 @@ class KeplerApp(QWidget):
 
     def adjust_geometry(self):
         if self.screen_width == 2560 and self.screen_height == 1440:
-            self.setGeometry(400, 300, 1000, 800)
+            place_on_primary(self, 400, 300, 1000, 800)
         elif self.screen_width == 1920 and self.screen_height == 1080:
-            self.setGeometry(300, 200, 1000, 800)
+            place_on_primary(self, 300, 200, 1000, 800)
         else:
-            self.setGeometry(300, 200, 1000, 800)
+            place_on_primary(self, 300, 200, 1000, 800)
         self.setMinimumSize(1000, 800)
 
     def updateSharedData(self, time, flux, flux_err):

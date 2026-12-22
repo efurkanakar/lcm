@@ -235,6 +235,12 @@ class DetrendingMixin:
         shown, keep = self._trends(segments, True)
         plain, _ = self._trends(segments, False)
         with_excl, without = (around_eclipse_scatter(self.time, self.flux / t, ~keep) for t in (shown, plain))
+        if keep.all():
+            scatter = "no point stands out below the trend (e.g. contact binary), so both fits are the same"
+        elif np.isnan(with_excl):
+            scatter = "too few eclipses to compare the fits"
+        else:
+            scatter = f"around-eclipse scatter, lower is better: {with_excl:.2f} ppt with eclipses excluded, {without:.2f} ppt without"
         if not self.exclude_eclipses_checkbox.isChecked():
             shown, keep = plain, np.ones(self.time.size, bool)
 
@@ -247,8 +253,6 @@ class DetrendingMixin:
         for start_time, end_time in segments:
             mask = (self.time >= start_time) & (self.time <= end_time)
             ax.plot(self.time[mask], shown[mask], "--", color="red", zorder=10)
-        scatter = ("too few eclipses to compare the fits" if np.isnan(with_excl) else
-                   f"around-eclipse scatter, lower is better: {with_excl:.2f} ppt with eclipses excluded, {without:.2f} ppt without")
         ax.set_title(f"{title}\n{scatter}", fontsize=10)
         ax.set_ylabel("Flux ($electrons^{-1}$)")
         ax.set_xlabel("Time - 2457000 ($day$)")
