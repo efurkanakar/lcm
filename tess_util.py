@@ -1,5 +1,8 @@
 import json
 import threading
+from bisect import bisect_left
+from functools import reduce
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import requests
@@ -22,20 +25,29 @@ AWS_BUCKET = "https://stpubdata.s3.amazonaws.com/"
 AWS_PREFIX = "tess/public/tid/"
 MAST_URL = "https://archive.stsci.edu/missions/tess/tid/"
 LC_SUFFIX = {120: "s_lc.fits", 20: "a_fast-lc.fits"}
+K2_PREFIX = "k2/public/lightcurves/"
+K2_CAMPAIGNS = (*range(9), *range(12, 20), 102, 111, 112)  # C10 and C11 are archived in parts, C9 has no light curves
+KEPLER_PREFIX = "kepler/public/lightcurves/"
+KEPLER_QUARTER_ENDS = (2009131, 2009166, 2009259, 2009350, 2010078, 2010174, 2010265, 2010355, 2011073,
+                       2011177, 2011271, 2012004, 2012088, 2012179, 2012277, 2013011, 2013098, 2013131)  # year and day, Q0-Q17
+NEXSCI_URL = "https://exoplanetarchive.ipac.caltech.edu/TAP/sync"
+NEXSCI_TARGETS = {"EPIC": ("k2targets", "epic_number"), "KIC": ("keplerstellar", "kepid")}
+K2_EARTH_POINT = 8
 _download_lock = threading.Lock()
+KVW_WINDOW, KVW_SHOULDER, KVW_HALF, KVW_SEARCH = 1.1, 0.55, 0.3, 0.1  # fractions of the eclipse duration
+KVW_HALVES = (0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.65, 0.8, 1.0)  # KvW half-widths tried, same unit
 
 
-def kvw(t, f, half, search, step):
-    """Kwee & van Woerden (1956) minimum time and error, relative to t = 0."""
+def kvw(t, f, half, search, step, rms=np.nan):
+    """Kwee & van Woerden (1956) minimum time relative to t = 0, with the Deeg (2021) error from the point noise rms."""
     order = np.argsort(t)
     t, f = t[order], f[order]
     ks = np.arange(1, int(half / step) + 1) * step
     trials = np.arange(-search, search, step / 20)
     s = np.array([np.sum((np.interp(T + ks, t, f) - np.interp(T - ks, t, f)) ** 2) for T in trials])
     near = np.abs(trials - trials[np.argmin(s)]) <= step
-    a, b, c = np.polyfit(trials[near], s[near], 2)
-    z = np.sum(np.abs(t) < half) / 4
-    return -b / (2 * a), np.sqrt((4 * a * c - b * b) / (4 * a * a * (z - 1)))
+    a, b, _ = np.polyfit(trials[near], s[near], 2)
+    return -b / (2 * a), rms * np.sqrt(2 / a) if a > 0 else np.nan
 
 
 def eclipse_ephemeris(time, flux):
@@ -62,6 +74,7 @@ def eclipse_ephemeris(time, flux):
         t0 = t0 + period if flux[in1].mean() < flux[in0].mean() else t0
         period *= 2
 
+    dur = eclipse_duration(time, flux, t0, period)
     epoch = np.round((time - t0) / period).astype(int)
     tau = time - (t0 + epoch * period)
     cut, shoulder, half, search = 1.6 * dur, 0.8 * dur, 0.9 * dur, 0.15 * dur
@@ -79,11 +92,105 @@ def eclipse_ephemeris(time, flux):
     e, dt = np.array(minima).T
     t_min = t0 + e * period + dt
     keep = np.abs(dt) < 0.9 * search
+    if keep.sum() < 3:
+        return t0, period, 0
     for _ in range(2):
         period, t0 = np.polyfit(e[keep], t_min[keep], 1)
         resid = t_min - (t0 + e * period)
         keep &= np.abs(resid) < 3 * np.std(resid[keep])
     return t0 + e[keep].min() * period, period, int(keep.sum())
+
+
+def eclipse_duration(time, flux, t0, period):
+    """First-to-last contact duration (days) of the eclipse at t0, from the steepest ingress and egress of the folded curve."""
+    width = max(np.median(np.diff(time)) / period, 0.001)
+    phase = ((time - t0) / period + 0.5) % 1 - 0.5
+    near = np.abs(phase) < 0.25
+    bins = np.round(phase[near] / width).astype(int)
+    centers, inverse = np.unique(bins, return_inverse=True)
+    level = np.array([np.median(flux[near][inverse == i]) for i in range(centers.size)])
+    slope = np.gradient(np.convolve(level, np.ones(3) / 3, mode="same"))
+    ingress = np.argmin(np.where(centers < 0, slope, np.inf))
+    egress = np.argmax(np.where(centers > 0, slope, -np.inf))
+    # Walk outwards from the steepest points until the curve has flattened
+    first, last = ingress, egress
+    while first > 1 and slope[first - 1] < 0.1 * slope[ingress]:
+        first -= 1
+    while last < centers.size - 2 and slope[last + 1] > 0.1 * slope[egress]:
+        last += 1
+    return min((centers[last] - centers[first]) * width, 0.3) * period
+
+
+def eclipse_profile(time, flux, t0, period, epochs, offset, duration):
+    """Eclipses of the given epochs around t0 + E * period + offset, divided by a line through their shoulders and
+    binned when several are stacked, with the point noise of the shoulders."""
+    cadence = np.median(np.diff(time))
+    tt, ff = [], []
+    for e in epochs:
+        tau = time - (t0 + e * period + offset)
+        w = np.abs(tau) < KVW_WINDOW * duration
+        sh = w & (np.abs(tau) > KVW_SHOULDER * duration)
+        tt.append(tau[w])
+        ff.append(flux[w] / np.polyval(np.polyfit(tau[sh], flux[sh], 1), tau[w]))
+    tt, ff = np.concatenate(tt), np.concatenate(ff)
+    if len(epochs) > 1:
+        idx = np.round(tt / cadence).astype(int)
+        tt, ff = np.array([(tt[idx == i].mean(), ff[idx == i].mean()) for i in np.unique(idx) if np.sum(idx == i) >= 3]).T
+    return tt, ff, np.std(np.diff(ff[np.abs(tt) > KVW_SHOULDER * duration])) / np.sqrt(2)
+
+
+def eclipse_minima(time, flux, t0, period, duration, group=1, half=KVW_HALF):
+    """KvW minima (epoch, time, error, eclipses used) at t0 + E * period, one per eclipse or per stack of `group`
+    eclipses, the epochs behind each minimum, and (epoch, reason) of every eclipse in the data that was not timed."""
+    cadence = np.median(np.diff(time))
+    window = KVW_WINDOW * duration
+    epoch = np.round((time - t0) / period).astype(int)
+    tau = time - (t0 + epoch * period)
+    covered = [e for e in np.unique(epoch)
+               if min(np.sum((epoch == e) & (tau < 0) & (tau > -window)), np.sum((epoch == e) & (tau > 0) & (tau < window)))
+               >= 0.8 * window / cadence]
+
+    # Stacks of consecutive eclipses that do not cross a data gap; short leftovers kept if at least half size
+    breaks = list(np.flatnonzero(np.diff(covered) > 5) + 1)
+    runs = [covered[a:b] for a, b in zip([0] + breaks, breaks + [len(covered)])]
+    stacks = [r[i:i + group] for r in runs for i in range(0, len(r), group) if len(r[i:i + group]) >= group / 2]
+    stacked = {e for st in stacks for e in st}
+    skipped = [(e, "partial coverage") for e in np.unique(epoch[np.abs(tau) < duration / 2]) if e not in set(covered)]
+    skipped += [(e, "too few for a stack") for e in covered if e not in stacked]
+
+    minima, members = [], []
+    for s in stacks:
+        # Wide search first, then cut again around the measured minimum so an offset ephemeris does not tilt the shoulders
+        offset = 0.0
+        for search in (3 * KVW_SEARCH * duration, KVW_SEARCH * duration):
+            tt, ff, rms = eclipse_profile(time, flux, t0, period, s, offset, duration)
+            dt, err = kvw(tt, ff, half * duration, search, cadence, rms)
+            if not (np.isfinite(err) and abs(dt) < search):
+                skipped += [(e, "KvW failed") for e in s]
+                break
+            offset += dt
+        else:
+            e_ref = s[len(s) // 2]
+            minima.append((e_ref, t0 + e_ref * period + offset, err, len(s)))
+            members.append(s)
+    return np.array(minima).reshape(-1, 4), members, sorted(skipped)
+
+
+def best_kvw_half(results):
+    """Index into KVW_HALVES with the smallest O-C scatter, or None below four minima; `results` holds, per sector,
+    the minima at every half-width, and each sector gets its own linear ephemeris."""
+    resid, dof = [[] for _ in KVW_HALVES], 0
+    for per_half in results:
+        common = reduce(np.intersect1d, [m[:, 0] for m in per_half])
+        if common.size < 3:
+            continue
+        dof += common.size - 2
+        for r, m in zip(resid, per_half):
+            t = m[np.isin(m[:, 0], common), 1]
+            r.append(t - np.polyval(np.polyfit(common, t, 1), common))
+    if dof < 2:
+        return None
+    return int(np.argmin([np.mean(np.concatenate(r) ** 2) for r in resid]))
 
 
 def sinusoid_ephemeris(time, flux):
@@ -125,35 +232,137 @@ def resolve_tic(star_name):
     return cache[key]
 
 
+def list_spoc_files(tic, sector):
+    """Base URL and file names of the SPOC products of one target in one sector."""
+    tid = f"{tic:016d}"
+    folder = f"s{sector:04d}/{tid[:4]}/{tid[4:8]}/{tid[8:12]}/{tid[12:]}/"
+    listing = requests.get(AWS_BUCKET, params={"list-type": 2, "prefix": AWS_PREFIX + folder}, timeout=30).text
+    names = re.findall(r"/([^/<]+)</Key>", listing)
+    if names:
+        return AWS_BUCKET + AWS_PREFIX + folder, names
+    # new sectors reach AWS later than MAST
+    response = requests.get(MAST_URL + folder, timeout=30)
+    return MAST_URL + folder, re.findall(r'href="(tess[^"/]+)"', response.text) if response.ok else []
+
+
+def spoc_cadences(tic, sectors):
+    """Sector -> exposure times (s) with a SPOC light curve, or None where the archive could not be reached."""
+    def cadences(sector):
+        try:
+            names = list_spoc_files(tic, sector)[1]
+        except requests.RequestException:
+            return None
+        return [exptime for exptime, suffix in LC_SUFFIX.items() if any(n.endswith("-" + suffix) for n in names)]
+
+    with ThreadPoolExecutor(8) as pool:
+        return dict(zip(sectors, pool.map(cadences, sectors)))
+
+
+def download_file(url, target):
+    """Download to a temporary name first, so an interrupted download never looks complete."""
+    response = requests.get(url, timeout=300)
+    response.raise_for_status()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_suffix(".part")
+    partial.write_bytes(response.content)
+    partial.replace(target)
+
+
 def fetch_spoc_lightcurve(tic, sector, exptime):
     """Local path of a SPOC light curve: from disk if downloaded before, else from the AWS mirror, else from MAST."""
     suffix = LC_SUFFIX[exptime]
     cache_dir = (load_download_dir() or Path.cwd()) / "mastDownload" / "TESS"
-    tid = f"{tic:016d}"
     with _download_lock:
-        local = sorted(cache_dir.glob(f"*/tess*-s{sector:04d}-{tid}-*-{suffix}"))
+        local = sorted(cache_dir.glob(f"*/tess*-s{sector:04d}-{tic:016d}-*-{suffix}"))
         if local:
             return local[-1]
 
-        folder = f"s{sector:04d}/{tid[:4]}/{tid[4:8]}/{tid[8:12]}/{tid[12:]}/"
-        listing = requests.get(AWS_BUCKET, params={"list-type": 2, "prefix": AWS_PREFIX + folder}, timeout=30).text
-        names, base = re.findall(rf"/([^/<]+-{suffix})</Key>", listing), AWS_BUCKET + AWS_PREFIX + folder
-        if not names:  # new sectors reach AWS later than MAST
-            base = MAST_URL + folder
-            response = requests.get(base, timeout=30)
-            names = re.findall(rf'href="([^"]+-{suffix})"', response.text) if response.ok else []
+        base, names = list_spoc_files(tic, sector)
+        names = [n for n in names if n.endswith("-" + suffix)]
         if not names:
             return None
 
         name = sorted(names)[-1]
-        response = requests.get(base + name, timeout=300)
-        response.raise_for_status()
         target = cache_dir / re.sub(r"[-_]lc\.fits$", "", name) / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        partial = target.with_suffix(".part")
-        partial.write_bytes(response.content)
-        partial.replace(target)
+        download_file(base + name, target)
         return target
+
+
+def resolve_kepler_id(star_name, catalog):
+    """Star name -> "EPIC" (K2) or "KIC" (Kepler) ID of the nearest target, cached across sessions; None without one."""
+    match = re.fullmatch(catalog + r"\s*(\d+)", star_name.strip(), re.IGNORECASE)
+    if match:
+        return int(match.group(1))
+    settings = QSettings("lcm", "lcm")
+    setting = f"star_{catalog.lower()}"
+    cache = json.loads(settings.value(setting, "{}"))
+    key = star_name.strip().lower()
+    if key not in cache:
+        coord = resolve_coordinates(star_name)
+        ra, dec, box = coord.ra.deg, coord.dec.deg, 10 / 3600
+        ra_box = box / np.cos(coord.dec.rad)
+        table, column = NEXSCI_TARGETS[catalog]
+        response = requests.get(NEXSCI_URL, timeout=30, params={
+            "format": "json",
+            "query": f"select {column},ra,dec from {table} where ra between {ra - ra_box:.6f} and {ra + ra_box:.6f} "
+                     f"and dec between {dec - box:.6f} and {dec + box:.6f}"})
+        response.raise_for_status()
+        found = response.json()
+        if not found:
+            return None
+        nearest = min(found, key=lambda r: coord.separation(SkyCoord(r["ra"], r["dec"], unit="deg")))
+        cache[key] = int(nearest[column])
+        settings.setValue(setting, json.dumps(cache))
+    return cache[key]
+
+
+def k2_key(epic, campaign):
+    """Archive key of a K2 light curve, up to the cadence suffix."""
+    return (f"{K2_PREFIX}c{campaign}/{epic // 100000 * 100000}/{epic % 100000 // 1000 * 1000:05d}/"
+            f"ktwo{epic:09d}-c{campaign:02d}_")
+
+
+def list_k2_lightcurves(epic):
+    """Available K2 light curves of one target as sorted (cadence, campaign) pairs, cadence being "slc" or "llc"."""
+    def cadences(campaign):
+        response = requests.get(AWS_BUCKET, params={"list-type": 2, "prefix": k2_key(epic, campaign)}, timeout=30)
+        response.raise_for_status()
+        return [(cadence, campaign) for cadence in re.findall(r"_([sl]lc)\.fits</Key>", response.text)]
+
+    with ThreadPoolExecutor(8) as pool:
+        return sorted(sum(pool.map(cadences, K2_CAMPAIGNS), []))
+
+
+def fetch_k2_lightcurve(epic, campaign, cadence):
+    """Local path of a K2 light curve: from disk if downloaded before, else from the AWS mirror."""
+    key = k2_key(epic, campaign) + f"{cadence}.fits"
+    name = key.rsplit("/", 1)[1]
+    cache_dir = (load_download_dir() or Path.cwd()) / "mastDownload" / "K2"
+    target = cache_dir / name.replace("lc.fits", "c") / name
+    if not target.exists():
+        download_file(AWS_BUCKET + key, target)
+    return target
+
+
+def list_kepler_lightcurves(kic):
+    """Archive keys of a target's Kepler light curves by (cadence, quarter); short cadence has several per quarter."""
+    folder = f"{KEPLER_PREFIX}{kic // 100000:04d}/{kic:09d}/"
+    response = requests.get(AWS_BUCKET, params={"list-type": 2, "prefix": folder}, timeout=30)
+    response.raise_for_status()
+    files = {}
+    for key, day, cadence in re.findall(r"<Key>([^<]+-(\d{7})\d+_([sl]lc)\.fits)</Key>", response.text):
+        files.setdefault((cadence, bisect_left(KEPLER_QUARTER_ENDS, int(day))), []).append(key)
+    return files
+
+
+def fetch_kepler_lightcurve(key):
+    """Local path of a Kepler light curve: from disk if downloaded before, else from the AWS mirror."""
+    name = key.rsplit("/", 1)[1]
+    cache_dir = (load_download_dir() or Path.cwd()) / "mastDownload" / "Kepler"
+    target = next(cache_dir.glob(f"*/{name}"), cache_dir / name.split("-")[0] / name)
+    if not target.exists():
+        download_file(AWS_BUCKET + key, target)
+    return target
 
 
 def tess_point_sectors(coord):
@@ -189,16 +398,16 @@ def get_tess_sector_data(star_name):
 def search_tess_sector(star_name):
     star_name = star_name.strip()
     if not star_name:
-        return "Please enter a star name.", [], {}
+        return "Please enter a star name.", [], {}, {}
 
     try:
         coord = resolve_coordinates(star_name)
         query_result = Tesscut.get_sectors(coordinates=coord)
     except Exception as e:
-        return f"Error querying TESS sectors: {e}", [], {}
+        return f"Error querying TESS sectors: {e}", [], {}, {}
 
     if len(query_result) == 0:
-        return f"No TESS observations found for star: {star_name}", [], {}
+        return f"No TESS observations found for star: {star_name}", [], {}, {}
 
     sector_numbers = []
     for sector in query_result['sectorName']:
@@ -218,7 +427,7 @@ def search_tess_sector(star_name):
         f"TESS observations for {star_name} found in sectors:<br><br>{sectors_text}</div>"
     )
 
-    return message, sector_numbers, tess_point_sectors(coord)
+    return message, sector_numbers, tess_point_sectors(coord), spoc_cadences(resolve_tic(star_name), sector_numbers)
 
 def tess_analysis(star_name, sector, exptime, flux_type, parent=None, apply_filter=True):
     try:

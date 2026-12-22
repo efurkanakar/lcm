@@ -15,6 +15,7 @@ from PyQt5.QtWidgets import QApplication, QWidget, QVBoxLayout, QLabel, QLineEdi
     QFormLayout, QMenu, QAbstractItemView, QShortcut, QFileDialog, QCheckBox, QMessageBox, QHeaderView, QAbstractScrollArea
 from PyQt5.QtCore import QDate, Qt
 from PyQt5.QtGui import QKeySequence, QIcon
+from lcm_app.common.ui_utils import place_on_primary
 import pandas as pd
 import shutil
 import os
@@ -526,7 +527,7 @@ class AstroApp(QWidget):
 
     def initUI(self):
         layout = QVBoxLayout()
-        self.setGeometry(800, 400, 250, 250)
+        place_on_primary(self, 800, 400, 250, 250)
         self.setWindowIcon(QIcon("images/icon.ico"))
 
         tabs = QTabWidget()

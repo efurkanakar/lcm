@@ -98,7 +98,7 @@ class TessQueryMixin(QWidget):
         self.download_data_btn = QPushButton("Download and Plot Data")
         self.download_data_btn.clicked.connect(self.download_and_plot_data)
         self.quality_nan_checkbox = QCheckBox("Filter Data")
-        self.quality_nan_checkbox.setToolTip("Filter out data where QUALITY == 0 and drop NaN values.")
+        self.quality_nan_checkbox.setToolTip("Keep only data with QUALITY == 0 (no quality flags) and drop NaN values.")
         self.quality_nan_checkbox.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.quality_nan_checkbox.setChecked(True)
         download_layout.addWidget(self.download_data_btn)

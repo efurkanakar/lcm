@@ -26,7 +26,7 @@ from PyQt5.QtCore import Qt, QSize, pyqtSlot, QSortFilterProxyModel, QTimer
 from PyQt5.QtWidgets import (
     QApplication, QWidget, QPushButton, QLineEdit, QTextEdit, QGroupBox,
     QComboBox, QSpinBox, QCheckBox, QFileDialog, QDialogButtonBox,
-    QMessageBox, QTabWidget, QSizePolicy, QFrame, QDialog, QVBoxLayout, QHBoxLayout,
+    QMessageBox, QTabBar, QTabWidget, QSizePolicy, QFrame, QDialog, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QTableView, QHeaderView, QMenuBar, QSystemTrayIcon
 )
 from PyQt5.QtGui import (
@@ -60,11 +60,13 @@ except ImportError:
 
 from lcm_app.controller import TESSController
 from lcm_app.config import load_download_dir, save_download_dir
-from lcm_app.common.ui_utils import show_info
+from lcm_app.common.ui_utils import show_info, place_on_primary
 from lcm_app.tess.ui_query import TessQueryMixin
 from lcm_app.tess.ui_outlier import OutlierMixin
 from lcm_app.tess.ui_detrending import DetrendingMixin
 from lcm_app.tess.ui_phase import PhaseMixin
+from lcm_app.tess.ui_minima import MinimaMixin
+from lcm_app.tess.ui_oc import OCMixin
 
 
 class MainWindow(QWidget):
@@ -176,9 +178,9 @@ class MainWindow(QWidget):
         self.txt_window = QWidget()
 
         if self.screen_width == 2560 and self.screen_height == 1440:
-            self.setGeometry(300, 600, 200, 10)
+            place_on_primary(self, 300, 600, 200, 10)
         elif self.screen_width == 1920 and self.screen_height == 1080:
-            self.setGeometry(110, 500, 200, 10)
+            place_on_primary(self, 110, 500, 200, 10)
 
     def show_info_message(self, text, duration=4000):
         """Show a short inline message under the main buttons (warning_label)."""
@@ -355,9 +357,9 @@ class MainWindow(QWidget):
                 manager.window.setWindowIcon(QIcon("images/star.ico"))
 
                 if self.screen_width == 2560 and self.screen_height == 1440:
-                    self.fig0.canvas.manager.window.setGeometry(600, 150, 1100, 700)
+                    place_on_primary(self.fig0.canvas.manager.window, 600, 150, 1100, 700)
                 elif self.screen_width == 1920 and self.screen_height == 1080:
-                    self.fig0.canvas.manager.window.setGeometry(430, 30, 970, 540)
+                    place_on_primary(self.fig0.canvas.manager.window, 430, 30, 970, 540)
 
                 self.ax = self.fig0.add_subplot(111)
 
@@ -429,9 +431,9 @@ class MainWindow(QWidget):
             self.obs = QWidget()
 
             if self.screen_width == 2560 and self.screen_height == 1440:
-                self.obs.setGeometry(600, 900, 190, 400)
+                place_on_primary(self.obs, 600, 900, 190, 400)
             elif self.screen_width == 1920 and self.screen_height == 1080:
-                self.obs.setGeometry(430, 650, 200, 380)
+                place_on_primary(self.obs, 430, 650, 200, 380)
 
             self.obs.setWindowTitle("Info")
             self.obs.setWindowIcon(QIcon("images/star.ico"))
@@ -615,9 +617,9 @@ class MainWindow(QWidget):
                     self.ax = self.fig2.add_subplot(111)
 
                     if self.screen_width == 2560 and self.screen_height == 1440:
-                        self.fig2.canvas.manager.window.setGeometry(800, 900, 900, 400)
+                        place_on_primary(self.fig2.canvas.manager.window, 800, 900, 900, 400)
                     elif self.screen_width == 1920 and self.screen_height == 1080:
-                        self.fig2.canvas.manager.window.setGeometry(660, 650, 740, 380)
+                        place_on_primary(self.fig2.canvas.manager.window, 660, 650, 740, 380)
 
                     self.fig2.subplots_adjust(left=0.086, right=0.981, top=0.898, bottom=0.159, hspace=0)
                     self.ax.plot(local_times.datetime, sunaltaz.alt, color="r", label="Sun")
@@ -713,9 +715,9 @@ class MainWindow(QWidget):
                 else:
                     self.minima_file_loaded = True
                     if self.screen_width == 2560 and self.screen_height == 1440:
-                        self.txt_window.setGeometry(1800, 550, 600, 200)
+                        place_on_primary(self.txt_window, 1800, 550, 600, 200)
                     elif self.screen_width == 1920 and self.screen_height == 1080:
-                        self.txt_window.setGeometry(1450, 440, 250, 200)
+                        place_on_primary(self.txt_window, 1450, 440, 250, 200)
 
                     layout = QVBoxLayout()
 
@@ -915,9 +917,9 @@ class MainWindow(QWidget):
                 self.simbad_star_name_input.setText(self.star_name)
 
             if self.screen_width == 2560 and self.screen_height == 1440:
-                self.simbad_window.setGeometry(1800, 550, 250, 70)
+                place_on_primary(self.simbad_window, 1800, 550, 250, 70)
             elif self.screen_width == 1920 and self.screen_height == 1080:
-                self.simbad_window.setGeometry(610, 500, 250, 70)
+                place_on_primary(self.simbad_window, 610, 500, 250, 70)
 
         except Exception as e:
             QMessageBox.critical(self, "Error", f"An error occurred: {e}")
@@ -1059,7 +1061,14 @@ def get_filter(filename):
 
 
 
-def html_tess_sector_message(sectors_raw, mapping: dict[int, tuple] | None) -> str:
+def cadence_label(exptimes) -> str:
+    """Light-curve products of one sector as shown to the user."""
+    if exptimes is None:
+        return "?"
+    return ", ".join({120: "2-min", 20: "20-s"}[e] for e in exptimes) or "FFI only"
+
+
+def html_tess_sector_message(sectors_raw, mapping: dict[int, tuple] | None, cadences: dict) -> str:
     """
     Generate an HTML snippet displaying TESS sectors with mid-point, camera, CCD and edge warning.
     - sectors_raw: iterable of sector numbers or iterables that contain sector numbers.
@@ -1092,10 +1101,10 @@ def html_tess_sector_message(sectors_raw, mapping: dict[int, tuple] | None) -> s
         bg = "#fafafa" if idx % 2 else "white"
         if sec in mapping:
             mid_dt, cam, ccd, near_edge = mapping[sec]
-            cells = [mid_dt.strftime("%Y-%m-%d"), cam, ccd,
+            cells = [cadence_label(cadences.get(sec)), mid_dt.strftime("%Y-%m-%d"), cam, ccd,
                      "<span style='color:#e65100;'>near edge</span>" if near_edge else ""]
         else:
-            cells = ["—", "—", "—", ""]
+            cells = [cadence_label(cadences.get(sec)), "—", "—", "—", ""]
         rows.append(
             f"<tr style='background:{bg};'>"
             f"<td style='padding:6px 12px; text-align:center;'>S{sec}</td>"
@@ -1117,7 +1126,7 @@ def html_tess_sector_message(sectors_raw, mapping: dict[int, tuple] | None) -> s
         "<th style='padding:8px 16px; border-bottom:1px solid #ccc; text-align:center;'>Sector</th>"
         + "".join(
             f"<th style='padding:8px 16px; border-bottom:1px solid #ccc; text-align:center;'>{h}</th>"
-            for h in ["Mid-point", "Camera", "CCD", "CCD edge"]
+            for h in ["Data", "Mid-point", "Camera", "CCD", "CCD edge"]
         ) +
         "</tr>"
         "</thead>"
@@ -1141,7 +1150,7 @@ def sector_midpoints():
         _SECTOR_MID_CACHE = dict(zip(df["SECTOR"].astype(int), df["mid"]))
     return _SECTOR_MID_CACHE
 
-class TESSWindow(TessQueryMixin, OutlierMixin, DetrendingMixin, PhaseMixin, QWidget):
+class TESSWindow(TessQueryMixin, OutlierMixin, DetrendingMixin, PhaseMixin, MinimaMixin, OCMixin, QWidget):
     def __init__(self, screen_width, screen_height, star_name=None, sector_numbers=None, main_window=None):
         super().__init__()
         self.ctrl = TESSController()
@@ -1150,6 +1159,8 @@ class TESSWindow(TessQueryMixin, OutlierMixin, DetrendingMixin, PhaseMixin, QWid
         self.screen_height = screen_height
         self.star_name = star_name
         self.sector_numbers = sector_numbers
+        self.sector_cadences = {}
+        self.loaded_sector = 0
         self.main_window = main_window
         self.canvas = None
         self.canvas_outliers = None
@@ -1359,12 +1370,19 @@ class TESSWindow(TessQueryMixin, OutlierMixin, DetrendingMixin, PhaseMixin, QWid
 
             # ---- Phase Fold Tab ----
             phase_tab = self._init_phase_tab()
+            minima_tab = self._init_minima_tab()
+            oc_tab = self._init_oc_tab()
 
 
             tabs.addTab(query_tab, "Query")
             tabs.addTab(outlier_tab, "Outlier")
             tabs.addTab(detrending_tab, "Detrending")
             tabs.addTab(phase_tab, "Phase Fold")
+            for tab, title in ((minima_tab, "Minima"), (oc_tab, "O−C")):
+                badge = QLabel("beta")
+                badge.setStyleSheet("color: dimgray; border: 1px solid gray; border-radius: 4px; padding: 0px 4px; "
+                                    "font-size: 7pt;")
+                tabs.tabBar().setTabButton(tabs.addTab(tab, title), QTabBar.RightSide, badge)
             tabs.setContentsMargins(2, 2, 2, 2)
 
             main_layout = QVBoxLayout()
@@ -1381,14 +1399,15 @@ class TESSWindow(TessQueryMixin, OutlierMixin, DetrendingMixin, PhaseMixin, QWid
             if self.sector_numbers:
                 self.sector_combo.addItems(map(str, self.sector_numbers))
                 self.sector_combo.setCurrentIndex(len(self.sector_numbers) - 1)
+            self.sector_combo.currentTextChanged.connect(self._update_exptimes)
 
-            self.setGeometry(300, 200, 1000, 800)  # Adjusted size
+            place_on_primary(self, 300, 200, 1000, 800)  # Adjusted size
 
 
         except Exception as e:
             QMessageBox.critical(self, "Error", f"An error occurred: {e}")
 
-    def _on_sector_search_finished(self, msg, sector_numbers, mapping):
+    def _on_sector_search_finished(self, msg, sector_numbers, mapping, cadences):
         star = self.star_name_input.text().strip() or self.star_name
         if not sector_numbers:
             msg = (
@@ -1401,7 +1420,7 @@ class TESSWindow(TessQueryMixin, OutlierMixin, DetrendingMixin, PhaseMixin, QWid
             )
             QMessageBox(self, windowTitle="Not Found", textFormat=Qt.RichText, text=msg).exec_()
             return
-        html = html_tess_sector_message(sector_numbers, mapping)
+        html = html_tess_sector_message(sector_numbers, mapping, cadences)
 
         QMessageBox(
             self,
@@ -1413,11 +1432,21 @@ class TESSWindow(TessQueryMixin, OutlierMixin, DetrendingMixin, PhaseMixin, QWid
         if sector_numbers:
             self._remember_star_name(star)
             self.sector_numbers = sector_numbers
+            self.sector_cadences = cadences
             self.sector_combo.clear()
-            self.sector_combo.addItems(map(str, sector_numbers))
-            self.sector_combo.setCurrentIndex(len(sector_numbers) - 1)
-            self.prefetch_thread = TESSPrefetchThread(star, sector_numbers[-1], 120)
-            self.prefetch_thread.start()
+            self.sector_combo.addItems(f"{s} (FFI)" if cadences.get(s) == [] else str(s) for s in sector_numbers)
+            with_lc = [s for s in sector_numbers if cadences.get(s)]
+            self.sector_combo.setCurrentIndex(sector_numbers.index((with_lc or sector_numbers)[-1]))
+            if with_lc:
+                self.prefetch_thread = TESSPrefetchThread(star, with_lc[-1], cadences[with_lc[-1]][0])
+                self.prefetch_thread.start()
+
+    def _update_exptimes(self, sector_text):
+        """Offer only the exposure times that have a light curve in the selected sector."""
+        sector = sector_text.split(" ")[0]
+        exptimes = self.sector_cadences.get(int(sector)) if sector.isdigit() else None
+        self.exptime_combo.clear()
+        self.exptime_combo.addItems([str(e) for e in exptimes or (120, 20)])
 
     def _on_sector_search_error(self, message):
         QMessageBox.critical(self, "Error", message)
@@ -1516,7 +1545,7 @@ class TESSWindow(TessQueryMixin, OutlierMixin, DetrendingMixin, PhaseMixin, QWid
         ax.set_ylabel("Flux ($electrons^{-1}$)")
 
         flux_label = getattr(self, "flux_type", "Light Curve").replace("_", " ")
-        sector = self.sector_combo.currentText()
+        sector = self.sector_combo.currentText().split(" ")[0]
         ax.set_title(f"{flux_label} Light Curve – Sector {sector}")
         canvas.draw()
 
@@ -1612,7 +1641,7 @@ class TESSWindow(TessQueryMixin, OutlierMixin, DetrendingMixin, PhaseMixin, QWid
 
     def download_and_plot_data(self):
         star_name = self.star_name_input.text().strip() or self.star_name
-        sector_txt = self.sector_combo.currentText()
+        sector_txt = self.sector_combo.currentText().split(" ")[0]
         if not star_name:
             QMessageBox.warning(self, "Warning", "Please enter a star name.")
             return
@@ -1656,6 +1685,7 @@ class TESSWindow(TessQueryMixin, OutlierMixin, DetrendingMixin, PhaseMixin, QWid
     def _on_tess_finished(self, time, flux, flux_err, quality):
         self._reset_tess_state()
         self.ctrl.load_new_data(time, flux, flux_err)
+        self.loaded_sector = self.tess_thread.sector
 
         self.update_query_plot()
         self.plot_data_in_outliers()
